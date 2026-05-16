@@ -13,8 +13,10 @@ import coursier.{
   util as csUtil
 }
 import dependency.*
+import dependency.parser.DependencyParser
 
 import java.net.URL
+import java.nio.charset.StandardCharsets
 
 import scala.build.CoursierUtils.*
 import scala.build.EitherCps.{either, value}
@@ -25,6 +27,7 @@ import scala.build.errors.{
   CoursierDependencyError,
   FetchingDependenciesError,
   NoScalaVersionProvidedError,
+  Severity,
   ToolkitVersionError
 }
 import scala.build.internal.Constants
@@ -137,6 +140,7 @@ object Artifacts {
     extraRepositories: Seq[Repository],
     keepResolution: Boolean,
     includeBuildServerDeps: Boolean,
+    enableToolkitCompilerPlugins: Boolean,
     cache: FileCache[Task],
     logger: Logger,
     maybeRecoverOnError: BuildException => Option[BuildException]
@@ -576,11 +580,35 @@ object Artifacts {
     val detailedArtifacts =
       value(fetchRes.fullDetailedArtifacts0.safeFullDetailedArtifacts)
         .collect { case (d, p, a, Some(f)) => (d, p, a, os.Path(f, Os.pwd)) }
+
+    val scalaOptWithToolkitPlugins: Option[ScalaArtifacts] =
+      (scalaArtifactsParamsOpt, scalaOpt) match {
+        case (Some(scalaArtifactsParams), Some(scala0)) if enableToolkitCompilerPlugins =>
+          val toolkitDerivedPlugins = value {
+            fetchToolkitCompilerPlugins(
+              toolkitDeps = dependencies.filter(toolkitDep),
+              detailedArtifacts = detailedArtifacts,
+              scalaArtifactsParams = scalaArtifactsParams,
+              extraRepositories = allExtraRepositories,
+              cache = cache,
+              logger = logger,
+              maybeRecoverOnError = maybeRecoverOnError
+            )
+          }
+          if (toolkitDerivedPlugins.isEmpty) Some(scala0)
+          else
+            Some(scala0.copy(
+              compilerPlugins =
+                (scala0.compilerPlugins ++ toolkitDerivedPlugins).distinctBy(_._3)
+            ))
+        case _ => scalaOpt
+      }
+
     Artifacts(
       javacPlugins0,
       extraJavacPlugins,
       defaultDependencies.map(_.value),
-      extraDependencies.map(_.value) ++ scalaOpt.toSeq.flatMap(_.extraDependencies),
+      extraDependencies.map(_.value) ++ scalaOptWithToolkitPlugins.toSeq.flatMap(_.extraDependencies),
       compileOnlyDependencies.map(_.value),
       internalDependencies.map(_.value),
       detailedArtifacts,
@@ -591,11 +619,120 @@ object Artifacts {
       extraCompileOnlyJars,
       extraRunnerJars,
       extraSourceJars,
-      scalaOpt,
+      scalaOptWithToolkitPlugins,
       hasRunner,
       addJvmJavaTestRunner,
       if (keepResolution) Some(fetchRes.resolution) else None
     )
+  }
+
+  /** Path inside published library JARs where Scala CLI records compiler plugin coordinates
+    * (collected from `using plugin` directives in the source). Consumers referencing such an
+    * artifact via `using toolkit` (with `using toolkit.compilerPlugins true`) re-apply these as
+    * compiler plugins for their own build.
+    */
+  val compilerPluginsManifestPath = "META-INF/scala-cli/compiler-plugins.txt"
+
+  private val toolkitUserParam: String = "toolkit"
+
+  /** A `Positioned[AnyDependency]` originating from a toolkit directive (see
+    * [[scala.build.preprocessing.directives.Toolkit]]) carries the `,toolkit` user param.
+    */
+  private val toolkitDep: Positioned[AnyDependency] => Boolean =
+    posDep => posDep.value.userParams.exists(_._1 == toolkitUserParam)
+
+  /** Reads the compiler-plugin manifest embedded in each fetched toolkit JAR (written at publish
+    * time by Scala CLI when the toolkit source declares `using plugin` directives) and resolves
+    * those coordinates as compiler plugins for the current build.
+    */
+  private def fetchToolkitCompilerPlugins(
+    toolkitDeps: Seq[Positioned[AnyDependency]],
+    detailedArtifacts: Seq[(CsDependency, csCore.Publication, csUtil.Artifact, os.Path)],
+    scalaArtifactsParams: ScalaArtifactsParams,
+    extraRepositories: Seq[Repository],
+    cache: FileCache[Task],
+    logger: Logger,
+    maybeRecoverOnError: BuildException => Option[BuildException]
+  ): Either[BuildException, Seq[(AnyDependency, String, os.Path)]] = either {
+    val toolkitModules: Set[(String, String)] = toolkitDeps.iterator
+      .map(_.value)
+      .map(d => d.module.organization -> d.module.name)
+      .toSet
+    val toolkitJarPaths = detailedArtifacts.iterator
+      .collect {
+        case (csDep, _, _, path)
+            if toolkitModules.contains(csDep.module.organization.value -> csDep.module.name.value) =>
+          path
+      }
+      .toVector
+      .distinct
+    val parsedCoords: Seq[Positioned[AnyDependency]] = toolkitJarPaths.flatMap { jarPath =>
+      readCompilerPluginsManifest(jarPath, logger).flatMap { coordLine =>
+        DependencyParser.parse(coordLine) match {
+          case Right(dep) =>
+            Some(Positioned(Position.File(Right(jarPath), (0, 0), (0, 0)) :: Nil, dep))
+          case Left(err) =>
+            logger.diagnostic(
+              s"Ignoring malformed compiler plugin coordinate '$coordLine' in toolkit ${jarPath.last}: $err",
+              Severity.Warning
+            )
+            None
+        }
+      }
+    }
+    if (parsedCoords.isEmpty) Nil
+    else value {
+      parsedCoords
+        .map { posDep =>
+          val posDep0 =
+            posDep.map(d => d.copy(userParams = d.userParams ++ Seq("intransitive" -> None)))
+          artifacts(
+            Seq(posDep0),
+            extraRepositories,
+            Some(scalaArtifactsParams.params),
+            logger,
+            cache.withMessage(
+              s"Downloading toolkit compiler plugin ${posDep.value.render}"
+            )
+          ).map(_.map { case (url, path) => (posDep0.value, url, path) })
+        }
+        .sequence
+        .left.flatMap {
+          CompositeBuildException(_)
+            .maybeRecoverWithDefault(Seq.empty, maybeRecoverOnError)
+        }
+        .map(_.flatten)
+    }
+  }
+
+  private def readCompilerPluginsManifest(jarPath: os.Path, logger: Logger): Seq[String] = {
+    if (!os.isFile(jarPath)) Nil
+    else {
+      var jar: java.util.jar.JarFile = null
+      try {
+        jar = new java.util.jar.JarFile(jarPath.toIO)
+        val entry = jar.getEntry(compilerPluginsManifestPath)
+        if (entry == null || entry.isDirectory) Nil
+        else {
+          val is      = jar.getInputStream(entry)
+          val content =
+            try new String(is.readAllBytes(), StandardCharsets.UTF_8)
+            finally is.close()
+          content.linesIterator
+            .map(_.trim)
+            .filter(line => line.nonEmpty && !line.startsWith("#"))
+            .toVector
+        }
+      }
+      catch {
+        case scala.util.control.NonFatal(e) =>
+          logger.debug(
+            s"Failed to read compiler plugin manifest from $jarPath: ${e.getMessage}"
+          )
+          Nil
+      }
+      finally if (jar != null) jar.close()
+    }
   }
 
   def scalaPyOrganization(version: String): String = {

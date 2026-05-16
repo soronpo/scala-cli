@@ -501,6 +501,7 @@ final case class BuildOptions(
       extraRepositories = extraRepositories,
       keepResolution = internal.keepResolution,
       includeBuildServerDeps = useBuildServer.getOrElse(true),
+      enableToolkitCompilerPlugins = scalaOptions.toolkitCompilerPlugins.getOrElse(false),
       cache = finalCache,
       logger = logger,
       maybeRecoverOnError = maybeRecoverOnError

@@ -15,7 +15,12 @@ final case class ScalaOptions(
   compilerPlugins: Seq[Positioned[AnyDependency]] = Nil,
   platform: Option[Positioned[Platform]] = None,
   extraPlatforms: Map[Platform, Positioned[Unit]] = Map.empty,
-  defaultScalaVersion: Option[String] = None
+  defaultScalaVersion: Option[String] = None,
+  /** Experimental: when set, scans toolkit dependencies for embedded compiler-plugin metadata
+    * (published by Scala CLI when the toolkit source declares `using plugin` directives) and
+    * automatically registers them as compiler plugins for the consumer build.
+    */
+  toolkitCompilerPlugins: Option[Boolean] = None
 ) {
   def orElse(other: ScalaOptions): ScalaOptions =
     ScalaOptions.monoid.orElse(this, other)

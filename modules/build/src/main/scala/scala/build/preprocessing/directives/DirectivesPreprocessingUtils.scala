@@ -31,6 +31,7 @@ object DirectivesPreprocessingUtils {
       directives.ScalaNative.handler,
       directives.ScalaVersion.handler,
       directives.Sources.handler,
+      directives.ToolkitCompilerPlugins.handler,
       directives.Watching.handler,
       directives.Tests.handler
     ).map(_.mapE(_.buildOptions))

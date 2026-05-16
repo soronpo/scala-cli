@@ -59,3 +59,34 @@ def main() = {
 
 ```
 This brings in all the dependencies mentioned in the custom toolkit file.
+
+## Bundling a compiler plugin with a custom toolkit (experimental)
+
+A custom toolkit may declare `using plugin` directives in its source. At publish
+time, Scala CLI records the corresponding compiler plugin coordinates as
+metadata inside the published library JAR (at
+`META-INF/scala-cli/compiler-plugins.txt`). 
+
+For example, suppose the toolkit is dependent on a custom compiler plugin
+`com.example::my-plugin:0.1.0`. Then the toolkit author's
+`LiHaoyiToolkit.scala` (continuing the example above) could look like:
+
+```scala title=LiHaoyiToolkit.scala
+//> using scala 2.13 3
+//> using publish.name toolkit
+//> using dep com.lihaoyi::upickle::4.0.2
+//> using plugin com.example:::my-plugin:0.1.0
+```
+
+Consumers using `using toolkit` may opt into picking up those compiler plugins
+automatically by adding the experimental directive
+`using toolkit.compilerPlugins true`:
+
+```scala
+//> using toolkit com.yadavan88:0.1.1-SNAPSHOT
+//> using toolkit.compilerPlugins true
+```
+
+This is gated as an experimental feature; only library JARs published by a
+recent enough Scala CLI contain the metadata, and consumers must explicitly
+enable the directive (running with `--power`) to apply it.

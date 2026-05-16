@@ -1,15 +1,17 @@
 package scala.cli.packaging
 
 import java.io.OutputStream
+import java.nio.charset.StandardCharsets
 import java.nio.file.StandardOpenOption.{CREATE, TRUNCATE_EXISTING}
 import java.nio.file.attribute.FileTime
 import java.util.jar.{Attributes as JarAttributes, JarOutputStream}
 import java.util.zip.{ZipEntry, ZipOutputStream}
 
-import scala.build.Build
+import scala.build.{Artifacts, Build}
 import scala.cli.internal.CachedBinary
 
 object Library {
+
   def libraryJar(
     builds: Seq[Build.Successful],
     mainClassOpt: Option[String] = None
@@ -81,6 +83,21 @@ object Library {
         val content = os.read.bytes(path)
         ent.setSize(content.length)
 
+        zos.putNextEntry(ent)
+        zos.write(content)
+        zos.closeEntry()
+      }
+
+      val compilerPlugins =
+        builds.flatMap(_.options.scalaOptions.compilerPlugins.map(_.value.render)).distinct
+      if (compilerPlugins.nonEmpty) {
+        val header  =
+          "# Compiler plugin coordinates declared via `using plugin` directives.\n" +
+            "# Consumed by Scala CLI when this artifact is referenced via `using toolkit`.\n"
+        val body    = compilerPlugins.mkString("", "\n", "\n")
+        val content = (header + body).getBytes(StandardCharsets.UTF_8)
+        val ent     = new ZipEntry(Artifacts.compilerPluginsManifestPath)
+        ent.setSize(content.length)
         zos.putNextEntry(ent)
         zos.write(content)
         zos.closeEntry()

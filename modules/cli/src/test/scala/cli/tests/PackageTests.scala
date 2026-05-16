@@ -74,6 +74,41 @@ class PackageTests extends TestUtil.ScalaCliSuite {
     }
   }
 
+  /** Tests - https://github.com/VirtusLab/scala-cli/issues/3134
+    * `using plugin` directives are recorded in the published library JAR so that consumers
+    * referencing it via `using toolkit` can re-apply them as compiler plugins.
+    */
+  test("library jar embeds compiler plugin coordinates from `using plugin` directives") {
+    val inputs = TestInputs(
+      files = Seq(os.rel / "Hello.scala" ->
+        """//> using scala 2.13
+          |//> using plugin org.typelevel:::kind-projector:0.13.4
+          |
+          |object Hello {
+          |  def main(args: Array[String]): Unit = println("hi")
+          |}
+          |""".stripMargin)
+    )
+    inputs.withBuild(defaultOptions, buildThreads, Some(bloopConfig)) { (_, _, maybeBuild) =>
+      val build      = maybeBuild.orThrow.successfulOpt.get
+      val libraryJar = Library.libraryJar(Seq(build))
+      val jar        = new java.util.jar.JarFile(libraryJar.toIO)
+      try {
+        val entry = jar.getEntry(scala.build.Artifacts.compilerPluginsManifestPath)
+        expect(entry != null)
+        val content =
+          new String(
+            jar.getInputStream(entry).readAllBytes(),
+            java.nio.charset.StandardCharsets.UTF_8
+          )
+        expect(content.contains("kind-projector"))
+        expect(content.contains("org.typelevel"))
+        expect(content.contains("0.13.4"))
+      }
+      finally jar.close()
+    }
+  }
+
   /** Fixes - https://github.com/VirtusLab/scala-cli/issues/2303 */
   test("accept packageType-native when using native platform") {
     val inputs = TestInputs(
